@@ -1,5 +1,6 @@
 // OpenRouter API wrapper + model routing
 const OPENROUTER_BASE = "https://openrouter.ai/api/v1";
+const DEFAULT_TIMEOUT_MS = 60_000;
 
 export const MODELS = {
   // Decompose uses nemotron (larger free model)
@@ -22,23 +23,30 @@ interface ChatOptions {
   temperature?: number;
   max_tokens?: number;
   stream?: boolean;
+  timeoutMs?: number;
 }
 
 export async function chat(
   messages: ChatMessage[],
   options: ChatOptions = {}
 ) {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("OPENROUTER_API_KEY environment variable is not set");
+  }
+
   const {
     model = MODELS.strong,
     temperature = 0.7,
     max_tokens = 4096,
     stream = false,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
   } = options;
 
   const res = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+      Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -48,6 +56,7 @@ export async function chat(
       max_tokens,
       stream,
     }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!res.ok) {
@@ -58,7 +67,7 @@ export async function chat(
   return res;
 }
 
-// Streaming version — returns a ReadableStream of text chunks
+// Streaming version — returns a ReadableStream of text chunks with proper SSE line buffering
 export async function chatStream(
   messages: ChatMessage[],
   options: Omit<ChatOptions, "stream"> = {}
@@ -69,36 +78,66 @@ export async function chatStream(
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+  let buffer = "";
 
   return new ReadableStream<string>({
     async pull(controller) {
-      const { done, value } = await reader.read();
-      if (done) {
-        controller.close();
-        return;
-      }
-
-      const chunk = decoder.decode(value, { stream: true });
-      // SSE format: "data: {...}\n\n"
-      const lines = chunk.split("\n");
-      for (const line of lines) {
-        if (line.startsWith("data: ")) {
-          const data = line.slice(6);
-          if (data === "[DONE]") {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            const trailing = buffer.trim();
+            if (trailing.startsWith("data: ")) {
+              const data = trailing.slice(6).trim();
+              if (data && data !== "[DONE]") {
+                try {
+                  const parsed = JSON.parse(data);
+                  const delta = parsed.choices?.[0]?.delta?.content;
+                  if (delta) controller.enqueue(delta);
+                } catch {
+                  // skip malformed trailing JSON
+                }
+              }
+            }
             controller.close();
             return;
           }
-          try {
-            const parsed = JSON.parse(data);
-            const delta = parsed.choices?.[0]?.delta?.content;
-            if (delta) {
-              controller.enqueue(delta);
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+
+          let emitted = false;
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith("data: ")) continue;
+            const data = line.slice(6).trim();
+            if (data === "[DONE]") {
+              controller.close();
+              await reader.cancel();
+              return;
             }
-          } catch {
-            // skip malformed JSON
+            try {
+              const parsed = JSON.parse(data);
+              const delta = parsed.choices?.[0]?.delta?.content;
+              if (delta) {
+                controller.enqueue(delta);
+                emitted = true;
+              }
+            } catch {
+              // skip malformed JSON event
+            }
           }
+
+          if (emitted) return;
         }
+      } catch (err) {
+        controller.error(err);
       }
+    },
+    async cancel() {
+      await reader.cancel();
     },
   });
 }
