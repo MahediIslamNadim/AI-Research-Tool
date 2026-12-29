@@ -2,6 +2,12 @@ import { NextRequest } from "next/server";
 import * as https from "https";
 import { Source } from "@/lib/types";
 import { MODELS } from "@/lib/openrouter";
+import {
+  consumeSseBuffer,
+  deduplicateSources,
+  extractJsonFromLlmOutput,
+  validateResearchQuery,
+} from "@/lib/researchUtils";
 
 export const runtime = "nodejs";
 export const maxDuration = 180;
@@ -12,24 +18,27 @@ function httpsFetch(url: string, options: any): Promise<{ ok: boolean; json: () 
     const req = https.request(
       {
         hostname: urlObj.hostname,
-        path: urlObj.pathname,
+        path: urlObj.pathname + urlObj.search,
         method: options.method || "GET",
         headers: options.headers || {},
-        timeout: 10000,
+        timeout: 15000,
       },
       (res) => {
         let body = "";
         res.on("data", (chunk) => (body += chunk));
         res.on("end", () => {
+          const status = res.statusCode ?? 0;
           resolve({
-            ok: res.statusCode! >= 200 && res.statusCode! < 300,
-            status: res.statusCode!,
+            ok: status >= 200 && status < 300,
+            status,
             json: async () => JSON.parse(body),
           });
         });
       }
     );
-    req.on("timeout", () => { req.destroy(); reject(new Error("Request timeout")); });
+    req.on("timeout", () => {
+      req.destroy(new Error("Request timeout"));
+    });
     req.on("error", (e) => reject(e));
     if (options.body) req.write(options.body);
     req.end();
@@ -42,15 +51,30 @@ function httpsFetchStream(url: string, options: any): Promise<{ body: NodeJS.Rea
     const req = https.request(
       {
         hostname: urlObj.hostname,
-        path: urlObj.pathname,
+        path: urlObj.pathname + urlObj.search,
         method: "POST",
         headers: options.headers || {},
         timeout: 120000,
       },
       (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 400) {
+          let errBody = "";
+          res.on("data", (chunk) => {
+            if (errBody.length < 2000) errBody += chunk;
+          });
+          res.on("end", () => {
+            reject(new Error(`OpenRouter HTTP ${status}: ${errBody.slice(0, 300)}`));
+          });
+          res.on("error", (e) => reject(e));
+          return;
+        }
         resolve({ body: res as unknown as NodeJS.ReadableStream });
       }
     );
+    req.on("timeout", () => {
+      req.destroy(new Error("Stream request timeout"));
+    });
     req.on("error", (e) => reject(e));
     if (options.body) req.write(options.body);
     req.end();
@@ -72,7 +96,8 @@ async function callOpenRouter(
   const fallbacks = fallbackChain[model] || [];
   const modelsToTry = [model, ...fallbacks];
 
-  for (const tryModel of modelsToTry) {
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const tryModel = modelsToTry[i];
     try {
       const result = await callOpenRouterInner(messages, tryModel, maxTokens, temperature);
       if (tryModel !== model) {
@@ -80,9 +105,11 @@ async function callOpenRouter(
       }
       return result;
     } catch (err: any) {
-      const isRateLimit = err?.message?.includes("429") || err?.message?.includes("rate limit");
-      if (isRateLimit && fallbacks.length > 0) {
-        console.warn(`[ModelRouter] Rate limited on ${model}, trying fallback...`);
+      const msg = String(err?.message || "").toLowerCase();
+      const isRateLimit = msg.includes("429") || msg.includes("rate limit");
+      const hasMoreFallbacks = i < modelsToTry.length - 1;
+      if (isRateLimit && hasMoreFallbacks) {
+        console.warn(`[ModelRouter] Rate limited on ${tryModel}, trying fallback...`);
         continue;
       }
       throw err;
@@ -109,23 +136,24 @@ async function callOpenRouterInner(
   });
 
   let answer = "";
+  let sseBuffer = "";
   const decoder = new TextDecoder();
   const reader = res.body as unknown as AsyncIterable<Uint8Array>;
   for await (const chunk of reader) {
     const text = decoder.decode(chunk, { stream: true });
-    const lines = text.split("\n");
-    for (const line of lines) {
-      if (line.startsWith("data: ")) {
-        const data = line.slice(6);
-        if (data === "[DONE]") break;
-        try {
-          const parsed = JSON.parse(data);
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) answer += delta;
-        } catch { /* skip */ }
-      }
-    }
+    const { deltas, done, remainder } = consumeSseBuffer(sseBuffer, text);
+    if (deltas.length > 0) answer += deltas.join("");
+    sseBuffer = remainder;
+    if (done) break;
   }
+
+  // Flush any trailing bytes/line from the SSE stream
+  const tail = decoder.decode();
+  if (tail || sseBuffer) {
+    const { deltas } = consumeSseBuffer(sseBuffer, `${tail}\n`);
+    if (deltas.length > 0) answer += deltas.join("");
+  }
+
   return answer;
 }
 
@@ -168,29 +196,34 @@ Query: "${query}"`;
       512,
       0.3
     );
-    const cleaned = result.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-    const parsed = JSON.parse(cleaned);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      subQuestions = parsed;
+    const parsed = extractJsonFromLlmOutput(result);
+    if (Array.isArray(parsed)) {
+      const validSubQuestions = parsed.filter(
+        (q): q is string => typeof q === "string" && q.trim().length > 0
+      );
+      if (validSubQuestions.length > 0) {
+        subQuestions = validSubQuestions;
+      }
     }
   } catch { /* fallback to original query */ }
 
-  // Step 2: Search each sub-question (sequential)
-  for (const sq of subQuestions.slice(0, 4)) {
-    const results = await tavilySearch(sq, 5);
-    if (results.length > 0) {
-      allResults.push(...results);
-      subQuestionsUsed.push(sq);
+  // Step 2: Search each sub-question in parallel
+  const initialTargets = subQuestions.slice(0, 4);
+  const initialBatches = await Promise.all(
+    initialTargets.map(async (sq) => ({
+      sq,
+      results: await tavilySearch(sq, 5),
+    }))
+  );
+  for (const batch of initialBatches) {
+    if (batch.results.length > 0) {
+      allResults.push(...batch.results);
+      subQuestionsUsed.push(batch.sq);
     }
   }
 
-  // Step 3: Deduplicate by URL
-  const seen = new Set<string>();
-  const uniqueResults = allResults.filter((r) => {
-    if (seen.has(r.url)) return false;
-    seen.add(r.url);
-    return true;
-  });
+  // Step 3: Deduplicate and sanitize URLs
+  let uniqueResults = deduplicateSources(allResults);
 
   // Step 4: Gap check
   const contentPreview = uniqueResults
@@ -215,12 +248,13 @@ Query: "${query}"`;
       100,
       0.2
     );
-    const cleaned = gapResult.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-    const parsed = JSON.parse(cleaned);
-    hasEnough = parsed.hasEnough !== false;
+    const parsed = extractJsonFromLlmOutput(gapResult);
+    if (parsed && typeof parsed === "object") {
+      hasEnough = parsed.hasEnough !== false;
+    }
   } catch { /* assume enough */ }
 
-  // Step 5: If not enough, do one more search with follow-up query
+  // Step 5: If not enough, run follow-up searches in parallel
   if (!hasEnough && subQuestions.length < 6) {
     const followUpPrompt = `Based on what we've searched so far, what additional search query would fill information gaps? Return ONLY a JSON array with 1-2 questions. If no gaps, return [].`;
 
@@ -234,16 +268,24 @@ Query: "${query}"`;
         200,
         0.4
       );
-      const cleaned = followUpResult.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-      const followUps = JSON.parse(cleaned);
+      const followUps = extractJsonFromLlmOutput(followUpResult);
       if (Array.isArray(followUps)) {
-        for (const fq of followUps.slice(0, 2)) {
-          const results = await tavilySearch(fq, 5);
-          if (results.length > 0) {
-            uniqueResults.push(...results);
-            subQuestionsUsed.push(fq);
+        const validFollowUps = followUps
+          .filter((fq): fq is string => typeof fq === "string" && fq.trim().length > 0)
+          .slice(0, 2);
+        const followUpBatches = await Promise.all(
+          validFollowUps.map(async (fq) => ({
+            fq,
+            results: await tavilySearch(fq, 5),
+          }))
+        );
+        for (const batch of followUpBatches) {
+          if (batch.results.length > 0) {
+            uniqueResults.push(...batch.results);
+            subQuestionsUsed.push(batch.fq);
           }
         }
+        uniqueResults = deduplicateSources(uniqueResults);
       }
     } catch { /* skip follow-ups */ }
   }
@@ -307,21 +349,16 @@ Rules:
 
   try {
     const verifyResult = await callOpenRouter(verificationMessages, MODELS.mid, 512, 0.2);
-    const cleaned = verifyResult.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-    const verifyParsed = JSON.parse(cleaned);
-    hasContradictions = verifyParsed.hasContradictions === true;
-    verificationNotes = Array.isArray(verifyParsed.notes) ? verifyParsed.notes : [];
+    const verifyParsed = extractJsonFromLlmOutput(verifyResult);
+    if (verifyParsed && typeof verifyParsed === "object") {
+      hasContradictions = verifyParsed.hasContradictions === true;
+      verificationNotes = Array.isArray(verifyParsed.notes)
+        ? verifyParsed.notes.filter((n: unknown): n is string => typeof n === "string" && n.trim().length > 0)
+        : [];
+    }
   } catch { /* skip verification on failure */ }
 
-  // Final dedup
-  const finalSeen = new Set<string>();
-  const finalResults = uniqueResults.filter((r: any) => {
-    if (finalSeen.has(r.url)) return false;
-    finalSeen.add(r.url);
-    return true;
-  });
-
-  const sources: Source[] = finalResults.map((r: any) => ({
+  const sources: Source[] = uniqueResults.map((r: any) => ({
     url: r.url,
     title: r.title,
     content: (r.content || "").slice(0, 200),
@@ -331,13 +368,24 @@ Rules:
 }
 
 export async function POST(req: NextRequest) {
-  const { query } = await req.json();
-  if (!query) {
-    return new Response(JSON.stringify({ error: "Missing query" }), {
+  let body: any;
+  try {
+    body = await req.json();
+  } catch {
+    return new Response(JSON.stringify({ error: "Invalid JSON request body" }), {
       status: 400,
       headers: { "Content-Type": "application/json" },
     });
   }
+
+  const validation = validateResearchQuery(body?.query);
+  if (!validation.ok) {
+    return new Response(JSON.stringify({ error: validation.error }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  const query = validation.query;
 
   // Check API keys early for graceful error
   if (!process.env.OPENROUTER_API_KEY) {
