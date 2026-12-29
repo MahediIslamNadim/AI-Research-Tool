@@ -1,5 +1,6 @@
 // Tavily search wrapper
 const TAVILY_BASE = "https://api.tavily.com";
+const DEFAULT_TIMEOUT_MS = 25_000;
 
 export interface TavilyResult {
   title: string;
@@ -19,24 +20,32 @@ export async function search(
     maxResults?: number;
     searchDepth?: "basic" | "advanced";
     includeRawContent?: boolean;
+    timeoutMs?: number;
   } = {}
 ): Promise<TavilyResult[]> {
+  const apiKey = process.env.TAVILY_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("TAVILY_API_KEY environment variable is not set");
+  }
+
   const {
     maxResults = 8,
     searchDepth = "advanced",
     includeRawContent = true,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
   } = options;
 
   const res = await fetch(`${TAVILY_BASE}/search`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      api_key: process.env.TAVILY_API_KEY,
+      api_key: apiKey,
       query,
       search_depth: searchDepth,
       include_raw_content: includeRawContent,
       max_results: maxResults,
     }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!res.ok) {
@@ -45,5 +54,5 @@ export async function search(
   }
 
   const data: TavilyResponse = await res.json();
-  return data.results;
+  return data.results ?? [];
 }
