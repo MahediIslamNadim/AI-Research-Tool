@@ -6,9 +6,16 @@ import AnswerStream from "./AnswerStream";
 interface MessageListProps {
   messages: Message[];
   isLoading: boolean;
+  onSelectExample?: (prompt: string) => void;
 }
 
-export default function MessageList({ messages, isLoading }: MessageListProps) {
+const EXAMPLE_PROMPTS = [
+  "What is quantum computing and how does it work?",
+  "Compare React vs Vue for large-scale apps",
+  "Latest developments in fusion energy",
+];
+
+export default function MessageList({ messages, isLoading, onSelectExample }: MessageListProps) {
   if (messages.length === 0) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center text-center px-4 py-12">
@@ -31,18 +38,17 @@ export default function MessageList({ messages, isLoading }: MessageListProps) {
         </p>
 
         <div className="mt-8 flex flex-col gap-2.5 w-full max-w-sm animate-fade-in-up" style={{ animationDelay: "300ms" }}>
-          {[
-            "What is quantum computing and how does it work?",
-            "Compare React vs Vue for large-scale apps",
-            "Latest developments in fusion energy 2025",
-          ].map((example, i) => (
-            <div
-              key={i}
-              className="px-4 py-2.5 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-xs text-[var(--muted)] text-left hover:border-[var(--accent)] hover:text-[var(--foreground)] transition-all duration-200 cursor-default"
+          {EXAMPLE_PROMPTS.map((example, i) => (
+            <button
+              key={example}
+              type="button"
+              disabled={isLoading || !onSelectExample}
+              onClick={() => onSelectExample?.(example)}
+              className="px-4 py-2.5 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-xs text-[var(--muted)] text-left hover:border-[var(--accent)] hover:text-[var(--foreground)] transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-default"
               style={{ animationDelay: `${400 + i * 100}ms` }}
             >
               {example}
-            </div>
+            </button>
           ))}
         </div>
       </div>

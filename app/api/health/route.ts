@@ -2,9 +2,8 @@ import { NextResponse } from "next/server";
 
 export async function GET() {
   const checks = {
-    openrouter_key: !!process.env.OPENROUTER_API_KEY,
-    tavily_key: !!process.env.TAVILY_API_KEY,
-    node_version: process.versions.node,
+    openrouter_key: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+    tavily_key: Boolean(process.env.TAVILY_API_KEY?.trim()),
     timestamp: new Date().toISOString(),
   };
 
@@ -18,6 +17,11 @@ export async function GET() {
         ? "All API keys configured"
         : "Missing API keys. Set OPENROUTER_API_KEY and TAVILY_API_KEY in .env",
     },
-    { status: allOk ? 200 : 503 }
+    {
+      status: allOk ? 200 : 503,
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    }
   );
 }
