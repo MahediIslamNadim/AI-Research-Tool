@@ -3,26 +3,43 @@
 import { useState, useRef, useEffect } from "react";
 import ChatInput from "@/components/ChatInput";
 import MessageList from "@/components/MessageList";
-import { Message } from "@/lib/types";
+import { Message, Source } from "@/lib/types";
+import { createMessageId, createSseParser, ParsedSseEvent } from "@/lib/sseClient.mjs";
 
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const handleStop = () => {
+    abortControllerRef.current?.abort();
+  };
+
   const handleSend = async (query: string) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     const userMsg: Message = {
-      id: crypto.randomUUID(),
+      id: createMessageId(),
       role: "user",
       content: query,
     };
     setMessages((prev) => [...prev, userMsg]);
     setIsLoading(true);
 
-    const assistantId = crypto.randomUUID();
+    const assistantId = createMessageId();
     setMessages((prev) => [
       ...prev,
       {
@@ -35,11 +52,48 @@ export default function Home() {
       },
     ]);
 
+    let accumulated = "";
+    let streamSources: Source[] = [];
+    let streamSubQuestions: string[] = [];
+    let streamHasContradictions = false;
+    let streamVerificationNotes: string[] = [];
+
+    const applyEvents = (events: ParsedSseEvent[]) => {
+      for (const { event, data } of events) {
+        if (event === "chunk" && typeof data.text === "string") {
+          accumulated += data.text;
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantId
+                ? {
+                    ...msg,
+                    content: accumulated,
+                    phase: "writing",
+                  }
+                : msg
+            )
+          );
+        } else if (event === "done") {
+          streamSources = Array.isArray(data.sources) ? (data.sources as Source[]) : [];
+          streamSubQuestions = Array.isArray(data.sub_questions_used)
+            ? (data.sub_questions_used as string[])
+            : [];
+          streamHasContradictions = Boolean(data.has_contradictions);
+          streamVerificationNotes = Array.isArray(data.verification_notes)
+            ? (data.verification_notes as string[])
+            : [];
+        } else if (event === "error") {
+          throw new Error(typeof data.message === "string" ? data.message : "Stream error");
+        }
+      }
+    };
+
     try {
       const res = await fetch("/api/research", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query }),
+        signal: controller.signal,
       });
 
       if (!res.ok) {
@@ -47,67 +101,25 @@ export default function Home() {
         throw new Error(errData.error || `Server error: ${res.status}`);
       }
 
-      // Read SSE stream
       const reader = res.body?.getReader();
       if (!reader) throw new Error("No response stream");
 
       const decoder = new TextDecoder();
-      let accumulated = "";
-      let streamSources: any[] = [];
-      let streamSubQuestions: string[] = [];
-      let streamHasContradictions = false;
-      let streamVerificationNotes: string[] = [];
-      let lastEventType = "";
+      const parser = createSseParser();
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-
         const text = decoder.decode(value, { stream: true });
-        const lines = text.split("\n");
-
-        for (const line of lines) {
-          if (line.startsWith("event: ")) {
-            lastEventType = line.slice(7).trim();
-            continue;
-          }
-          if (line.startsWith("data: ")) {
-            const rawData = line.slice(6);
-            try {
-              const eventData = JSON.parse(rawData);
-
-              if (lastEventType === "chunk") {
-                // Streaming text chunk
-                accumulated += eventData.text;
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === assistantId
-                      ? {
-                          ...msg,
-                          content: accumulated,
-                          phase: "writing",
-                        }
-                      : msg
-                  )
-                );
-              } else if (lastEventType === "done") {
-                streamSources = eventData.sources || [];
-                streamSubQuestions = eventData.sub_questions_used || [];
-                streamHasContradictions = eventData.has_contradictions || false;
-                streamVerificationNotes = eventData.verification_notes || [];
-              } else if (lastEventType === "error") {
-                throw new Error(eventData.message || "Stream error");
-              }
-            } catch (e) {
-              // Skip malformed JSON lines
-              if (e instanceof SyntaxError) continue;
-              throw e;
-            }
-          }
-        }
+        applyEvents(parser.feed(text));
       }
 
-      // Finalize message with all metadata
+      const trailing = decoder.decode();
+      if (trailing) {
+        applyEvents(parser.feed(trailing));
+      }
+      applyEvents(parser.flush());
+
       setMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantId
@@ -124,19 +136,29 @@ export default function Home() {
         )
       );
     } catch (err: unknown) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
       const errMessage = err instanceof Error ? err.message : "Unknown error";
       setMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantId
             ? {
                 ...msg,
-                content: `Error: ${errMessage}`,
+                content: isAbort
+                  ? accumulated || "Research stopped."
+                  : `Error: ${errMessage}`,
+                sources: streamSources,
+                subQuestions: streamSubQuestions,
+                hasContradictions: streamHasContradictions,
+                verificationNotes: streamVerificationNotes,
                 phase: "done",
               }
             : msg
         )
       );
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsLoading(false);
     }
   };
@@ -167,7 +189,13 @@ export default function Home() {
       {/* Messages area */}
       <main className="relative z-10 flex-1 overflow-y-auto px-4 py-6">
         <div className="max-w-3xl mx-auto">
-          <MessageList messages={messages} isLoading={isLoading} />
+          <MessageList
+            messages={messages}
+            isLoading={isLoading}
+            onSelectExample={(example) => {
+              if (!isLoading) void handleSend(example);
+            }}
+          />
           <div ref={messagesEndRef} />
         </div>
       </main>
@@ -175,7 +203,7 @@ export default function Home() {
       {/* Input area */}
       <footer className="relative z-10 px-4 py-4 border-t border-[var(--border)] bg-[var(--surface)]/60 backdrop-blur-md">
         <div className="max-w-3xl mx-auto">
-          <ChatInput onSend={handleSend} isLoading={isLoading} />
+          <ChatInput onSend={handleSend} onStop={handleStop} isLoading={isLoading} />
         </div>
       </footer>
     </div>
